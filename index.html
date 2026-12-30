@@ -142,7 +142,7 @@ async function connectPrinter() {
             try {
                 const service = await server.getPrimaryService(uuid);
                 const chars = await service.getCharacteristics();
-                printerCharacteristic = chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+                printerCharacteristic = chars.find(c => c.properties.writeWithoutResponse || c.properties.write);
                 if (printerCharacteristic) break;
             } catch (e) { continue; }
         }
@@ -157,35 +157,99 @@ async function connectPrinter() {
     }
 }
 
+async function writeBleData(characteristic, data, isBitmap = false, speedVal = 2) {
+    const useNoResp = Boolean(characteristic.properties.writeWithoutResponse);
+    // বড় বিটম্যাপে বাফার ড্রপ এড়াতে নিরাপদ চাঙ্ক সাইজ
+    const chunkSize = isBitmap ? 96 : (useNoResp ? 160 : 128);
+    const delayMs = isBitmap
+        ? (speedVal === 0 ? 22 : (speedVal === 1 ? 14 : 8))
+        : (useNoResp ? (speedVal === 0 ? 10 : (speedVal === 1 ? 4 : 1)) : (speedVal === 0 ? 12 : (speedVal === 1 ? 5 : 2)));
+
+    for (let i = 0; i < data.length; i += chunkSize) {
+        const slice = data.slice(i, i + chunkSize);
+        if (useNoResp && typeof characteristic.writeValueWithoutResponse === 'function') {
+            await characteristic.writeValueWithoutResponse(slice);
+        } else {
+            await characteristic.writeValue(slice);
+        }
+        if (delayMs > 0 && i + chunkSize < data.length) {
+            await new Promise(r => setTimeout(r, delayMs));
+        }
+    }
+}
+
+function splitFivePerLine(text) {
+    const lines = [];
+    const rawLines = text.split(/\r?\n/);
+    for (const raw of rawLines) {
+        const compact = raw.replace(/\s+/g, '');
+        if (!compact) continue;
+        const chars = Array.from(compact);
+        for (let i = 0; i < chars.length; i += 5) {
+            lines.push(chars.slice(i, i + 5).join(' '));
+        }
+    }
+    return lines.length ? lines : [text];
+}
+
 function textToBitmap(text, fontSizeVal) {
     const canvas = document.getElementById('printCanvas');
     const ctx = canvas.getContext('2d');
-    const width = 384; 
-    
-    // ফন্ট সাইজ নির্ধারণ (নতুন অপশনের জন্য ৭৬ পিক্সেল)
-    let fs = fontSizeVal === 0 ? 24 : (fontSizeVal === 16 ? 32 : (fontSizeVal === 32 ? 42 : (fontSizeVal === 48 ? 55 : 76)));
-    
-    // 900 ওজন ব্যবহার করে আরও মোটা বোল্ড ফন্ট সেট করা
-    ctx.font = `900 ${fs}px Arial, sans-serif`;
-    const lines = [];
-    let currentLine = "";
-    const words = text.split(""); 
-    for (let i = 0; i < words.length; i++) {
-        let testLine = currentLine + words[i];
-        if (ctx.measureText(testLine).width > width) {
-            lines.push(currentLine); currentLine = words[i];
-        } else { currentLine = testLine; }
+    const width = 384;
+    const isFiveDigits = fontSizeVal === 76;
+
+    let fs = fontSizeVal === 0 ? 24 : (fontSizeVal === 16 ? 32 : (fontSizeVal === 32 ? 42 : (fontSizeVal === 48 ? 55 : 64)));
+    let lines = [];
+
+    if (isFiveDigits) {
+        lines = splitFivePerLine(text);
+        // ৫টি সংখ্যা/অক্ষর যেন এক লাইনে ৩৮৪px-এর ভেতরে পুরোপুরি ধরে
+        ctx.font = `900 ${fs}px Arial, sans-serif`;
+        const maxLineWidth = Math.max(...lines.map(l => ctx.measureText(l).width), 1);
+        if (maxLineWidth > width - 8) {
+            fs = Math.max(36, Math.floor(fs * ((width - 8) / maxLineWidth)));
+        }
+    } else {
+        ctx.font = `900 ${fs}px Arial, sans-serif`;
+        let currentLine = "";
+        const words = Array.from(text);
+        for (let i = 0; i < words.length; i++) {
+            if (words[i] === '\n') {
+                lines.push(currentLine);
+                currentLine = "";
+                continue;
+            }
+            const testLine = currentLine + words[i];
+            if (ctx.measureText(testLine).width > width) {
+                lines.push(currentLine);
+                currentLine = words[i];
+            } else {
+                currentLine = testLine;
+            }
+        }
+        lines.push(currentLine);
     }
-    lines.push(currentLine);
+
+    const lineHeight = fs + (isFiveDigits ? 18 : 10);
     canvas.width = width;
-    canvas.height = lines.length * (fs + 10) + 10;
-    
-    ctx.fillStyle = "white"; 
+    canvas.height = lines.length * lineHeight + 12;
+
+    ctx.fillStyle = "white";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "black"; 
-    ctx.font = `900 ${fs}px Arial, sans-serif`; 
+    ctx.fillStyle = "black";
+    ctx.font = `900 ${fs}px Arial, sans-serif`;
     ctx.textBaseline = "top";
-    lines.forEach((l, i) => ctx.fillText(l, 0, i * (fs + 10)));
+
+    lines.forEach((l, i) => {
+        const y = 6 + i * lineHeight;
+        if (isFiveDigits) {
+            const w = ctx.measureText(l).width;
+            const x = Math.max(0, Math.floor((width - w) / 2));
+            ctx.fillText(l, x, y);
+        } else {
+            ctx.fillText(l, 0, y);
+        }
+    });
 
     const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const pixels = imageData.data;
@@ -200,6 +264,23 @@ function textToBitmap(text, fontSizeVal) {
         }
     }
     return { data: bitmap, width: canvas.width / 8, height: canvas.height };
+}
+
+function buildSlicedRasterCommands(bitmap, sliceHeight = 32) {
+    const bytes = [];
+    const rowBytes = bitmap.width;
+    for (let y = 0; y < bitmap.height; y += sliceHeight) {
+        const h = Math.min(sliceHeight, bitmap.height - y);
+        const header = [
+            0x1d, 0x76, 0x30, 0x00,
+            rowBytes & 0xff, (rowBytes >> 8) & 0xff,
+            h & 0xff, (h >> 8) & 0xff
+        ];
+        const start = y * rowBytes;
+        const end = start + h * rowBytes;
+        bytes.push(...header, ...bitmap.data.slice(start, end));
+    }
+    return bytes;
 }
 
 // সিলেক্ট করা ফাইল থেকে বিটম্যাপ তৈরি করার ফাংশন
@@ -273,38 +354,33 @@ async function handlePrint() {
         const configCmds = [
             0x1b, 0x40,                         
             0x1d, 0x7c, printDensityValue,      
-            0x1b, 0x73, printSpeedValue,        
             0x1b, 0x45, 0x01                    
         ];
 
         let payloadBytes = [...configCmds, ...encoder.encode(header)];
+        let hasBitmap = Boolean(imageFile);
 
         if (smsBody) {
-            // ৫টি সংখ্যার অপশন বা বাংলা থাকলে ইমেজ মোড ব্যবহার করা হবে যাতে নিখুঁত সাইজ ও ব্রেক কাজ করে
             if (hasBangla(smsBody) || fontSizeValue === 76) {
+                hasBitmap = true;
                 const textBitmap = textToBitmap(smsBody, fontSizeValue);
-                const textBitmapHeader = [0x1d, 0x76, 0x30, 0x00, textBitmap.width & 0xff, (textBitmap.width >> 8) & 0xff, textBitmap.height & 0xff, (textBitmap.height >> 8) & 0xff];
-                payloadBytes.push(...textBitmapHeader, ...textBitmap.data, 0x0a);
+                payloadBytes.push(...buildSlicedRasterCommands(textBitmap, 32), 0x0a);
             } else {
-                payloadBytes.push(0x1d, 0x21, fontSizeValue, ...encoder.encode(smsBody + "\n"));
+                const sizeByte = Math.min(Math.max(fontSizeValue, 0), 0x77);
+                payloadBytes.push(0x1d, 0x21, sizeByte, ...encoder.encode(smsBody + "\n"), 0x1d, 0x21, 0x00);
             }
         }
 
         if (imageFile) {
             const imgBitmap = await processImageToBitmap(imageFile);
-            const imgBitmapHeader = [0x1d, 0x76, 0x30, 0x00, imgBitmap.width & 0xff, (imgBitmap.width >> 8) & 0xff, imgBitmap.height & 0xff, (imgBitmap.height >> 8) & 0xff];
-            payloadBytes.push(...imgBitmapHeader, ...imgBitmap.data, 0x0a);
+            payloadBytes.push(...buildSlicedRasterCommands(imgBitmap, 32), 0x0a);
         }
 
         payloadBytes.push(0x1b, 0x45, 0x00, 0x0a, 0x0a, 0x0a, 0x0a);
 
         const printData = new Uint8Array(payloadBytes);
+        await writeBleData(printerCharacteristic, printData, hasBitmap, printSpeedValue);
 
-        const CHUNK_SIZE = 64; 
-        for (let i = 0; i < printData.length; i += CHUNK_SIZE) {
-            await printerCharacteristic.writeValue(printData.slice(i, i + CHUNK_SIZE));
-            await new Promise(r => setTimeout(r, 10)); 
-        }
         updateStatus("প্রিন্ট সম্পন্ন!");
     } catch (error) {
         updateStatus("ব্যর্থ: " + error);
@@ -314,7 +390,7 @@ async function handlePrint() {
 
 async function sendAction(type) {
     if (!printerCharacteristic && !(await connectPrinter())) return;
-    if (type === 'feed') await printerCharacteristic.writeValue(new Uint8Array([0x0a, 0x0a, 0x0a]));
+    if (type === 'feed') await writeBleData(printerCharacteristic, new Uint8Array([0x0a, 0x0a, 0x0a]), false, 2);
 }
 
 function clearText() { 
